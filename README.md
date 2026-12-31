@@ -1,394 +1,200 @@
 # The Hive
 
-> An intelligent, multi-device digital wellness and productivity monitoring platform powered by AI-driven semantic categorization.
+The Hive is a digital wellness and productivity tracker that works across several devices. A Chrome extension reports the sites a user visits, an Android app reports the apps they use, and a central server sorts that activity into categories, scores it according to the user's role, and ranks users against each other.
 
----
-
-## Table of Contents
-
-- [About](#about)
-- [Features](#features)
-- [Project Architecture](#project-architecture)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Database Schema](#database-schema)
-- [Installation & Setup](#installation--setup)
-- [Configuration](#configuration)
-- [API Overview](#api-overview)
-- [Extension Overview](#extension-overview)
-- [Contributing](#contributing)
-- [License](#license)
-- [Contact & Support](#contact--support)
-
----
-
-## About
-
-**The Hive** is a full-stack digital wellness platform designed to give users deep, actionable insights into their browsing and application habits. Rather than simple time-tracking, The Hive uses transformer-based AI embeddings to intelligently categorize every website and application — no manual tagging required.
-
-Data is synchronized in real-time across multiple devices (Android mobile app + Chrome browser extension), aggregated into daily activity reports, and fed into a Bayesian rating system that tracks engagement quality over time. The platform rewards consistent, productive digital habits through a tier progression system, streaks, and ranked leaderboards.
-
-**What problem does it solve?** Most screen time tools show you raw numbers. The Hive gives you *context* — whether that hour on your computer was spent in Computer Science, Design, Business, or general browsing — and turns that into meaningful trends and ratings.
-
----
+An APK, a demo and the ideathon submission for the project are in this [Google Drive folder](https://drive.google.com/drive/folders/1mY4WEmK71DEOqHUZm5LLhNixnlYKYNPV?usp=sharing).
 
 ## Features
 
-- **AI-Powered Categorization** — Uses `@xenova/transformers` to generate 384-dimensional semantic embeddings for automatic site/app classification via PostgreSQL's vector extension and HNSW similarity search.
-- **Multi-Device Sync** — Unified tracking across Android (mobile app) and Chrome (browser extension), all reporting to a single central server.
-- **Real-Time Event Streaming** — WebSocket support for live activity updates and push notifications.
-- **Idle State Detection** — Distinguishes truly active usage from idle/locked screen time, ensuring accurate data.
-- **Bayesian Rating System** — Glicko-style `mu`/`sigma` scoring reflects the quality and consistency of a user's digital activity.
-- **Tier & Streak System** — Users progress through tiers (BRONZE and above) and maintain streaks for sustained engagement.
-- **Historical Analytics** — Daily activity aggregation by category for trend analysis and personal insights.
-- **Secure Authentication** — JWT-based auth with bcrypt password hashing.
-- **Privacy-First** — Tracks domain names and app identifiers only; never page content or personal data.
+- Users register once and link any number of devices to the same account. Activity from all of them adds up to one set of daily totals.
+- Sites and apps are categorized automatically as development, competitive programming, design, writing, education, communication, social media or entertainment.
+- Each user picks a persona (computer science, design, business or general), which decides how much each category helps or hurts their daily score.
+- A nightly job updates every active user's rating, tier and streak.
+- The Android app shows the user's rating, today's score, a category breakdown, percentile rankings per category and a leaderboard of the top ten users.
+- The Chrome extension's popup handles sign-up and login and shows the site currently being tracked.
+- The server publishes live statistics over a WebSocket. No client in this repository uses it yet.
 
----
-
-## Project Architecture
-
-The Hive is a three-tier monorepo:
+## Architecture
 
 ```
 ┌─────────────────────┐     ┌─────────────────────┐
-│   Chrome Extension  │     │   Android Mobile App │
-│   (MV3 / JS)        │     │   (Kotlin / Gradle)  │
-└────────┬────────────┘     └──────────┬───────────┘
-         │   REST API + JWT             │
-         └──────────────┬──────────────┘
-                        ▼
-          ┌─────────────────────────┐
-          │     Central Server      │
-          │  Node.js / Express 5    │
-          │  + WebSocket (ws)       │
-          └──────────┬──────────────┘
-                     │
-          ┌──────────▼──────────────┐
-          │  PostgreSQL Database    │
-          │  + pgvector extension   │
-          │  + uuid-ossp extension  │
-          └─────────────────────────┘
+│   Chrome extension  │     │     Android app     │
+│   (Manifest V3)     │     │  (Kotlin, Compose)  │
+└──────────┬──────────┘     └──────────┬──────────┘
+           │        REST API + JWT     │
+           └─────────────┬─────────────┘
+                         ▼
+           ┌───────────────────────────┐
+           │      Central server       │
+           │   Node.js, Express, ws    │
+           └─────────────┬─────────────┘
+                         ▼
+           ┌───────────────────────────┐
+           │   PostgreSQL + pgvector   │
+           └───────────────────────────┘
 ```
 
-- **Chrome Extension** captures real-time tab activity and ships events to the server.
-- **Android App** tracks mobile app usage and syncs reports.
-- **Central Server** handles authentication, event ingestion, AI categorization, rating computation, and analytics.
-- **PostgreSQL** persists all data, with the `vector` extension enabling semantic similarity search.
+The Chrome extension's service worker listens for tab switches, navigation, tab closes and window focus changes. When the active site changes it tells the server that the old site was closed and the new one is active. It sends only the hostname, never the full URL or page content, and ignores pages that are not HTTP or HTTPS. The server keeps the open session for each device in memory and adds its duration to the daily totals when it ends. Sessions shorter than one minute are discarded.
 
----
+The Android app reads foreground times from Android's usage statistics. A WorkManager job sends the previous day's totals about once a day, starting at midnight, and a button on the dashboard sends the totals for today so far. The dashboard refreshes itself every 30 seconds.
 
-## Tech Stack
+### Categorization
 
-### Central Server
-| Component | Technology |
-|-----------|-----------|
-| Runtime | Node.js 14+ |
-| Framework | Express.js 5.2.1 |
-| Database | PostgreSQL 12+ (uuid-ossp, vector extensions) |
-| Authentication | JWT (`jsonwebtoken` 9.0.3) |
-| Password Hashing | `bcrypt` 6.0.0 |
-| AI / ML | `@xenova/transformers` 2.17.2 |
-| Real-time | WebSocket (`ws` 8.8.19) |
-| Task Scheduling | `node-cron` 4.2.1 |
-| DB Client | `pg` 8.19.0 |
-| Dev Server | `nodemon` 3.1.14 |
+The server first looks for an exact match among the sites and apps it already knows. If there is none, it computes a 384-dimensional embedding of the name with the `Xenova/bge-small-en-v1.5` model, which runs inside the Node.js process, and uses pgvector to find the closest known entry by cosine similarity. If nothing scores at least 0.5, it compares the name with a short description of each category. Names that still do not match are stored as uncategorized and added to a queue table. The list of known entries starts with 120 sites and apps and grows as new names are matched.
 
-### Mobile Application
-| Component | Technology |
-|-----------|-----------|
-| Language | Kotlin |
-| Build System | Gradle (Kotlin DSL) |
-| Framework | Android with AndroidX |
-| JVM | -Xmx2048m, UTF-8 encoding |
+### Scoring and rating
 
-### Chrome Extension
-| Component | Technology |
-|-----------|-----------|
-| Manifest | Version 3 |
-| Language | Vanilla JavaScript |
-| Chrome APIs | Tabs, Storage, Idle, Runtime, Windows |
+The daily score is the sum over categories of `ln(1 + minutes)` multiplied by the weight for that category and persona. Social media and entertainment have negative weights for every persona. The weights are in `Central Server/src/config/categories.js`.
 
----
+At midnight, server time, a scheduled job treats the previous day's score as a noisy observation of the user's skill and applies a Bayesian update to a mean and an uncertainty. The displayed rating is the mean minus twice the uncertainty. Tiers run from Bronze to Diamond and depend on the user's percentile among everyone who was active that day. The streak grows by one if the user spent at least 60 minutes in categories with a positive weight for their persona, and otherwise resets to zero. These constants are in `Central Server/src/config/scoring.js`.
 
-## Project Structure
+## Tech stack
+
+The server uses Node.js, Express 5, `ws`, `node-cron`, `pg`, `jsonwebtoken`, `bcrypt` and `@xenova/transformers`, with PostgreSQL and the pgvector extension for storage. The Android app is written in Kotlin with Jetpack Compose, WorkManager, OkHttp and Gson. It supports Android 7.0 (API 24) and later. The Chrome extension is plain JavaScript with no build step.
+
+## Setup
+
+You need Node.js 18 or later, PostgreSQL with the pgvector extension available, Google Chrome, and Android Studio with the Android 36 SDK if you want to build the app.
+
+### Central server
+
+```bash
+git clone https://github.com/schizophrenicmaniac/The-Hive.git
+cd "The-Hive/Central Server"
+npm ci
+```
+
+Create an empty database and load the schema. The schema enables the `vector` and `uuid-ossp` extensions, so the database user needs permission to create them.
+
+```bash
+createdb -U postgres the_hive
+psql -U postgres -d the_hive -f schema.sql
+```
+
+If you do not have pgvector installed, you can run a database that includes it in Docker instead:
+
+```bash
+docker run -d --name the-hive-db -e POSTGRES_PASSWORD=change-me -e POSTGRES_DB=the_hive -p 5432:5432 pgvector/pgvector:pg17
+docker exec -i the-hive-db psql -U postgres -d the_hive < schema.sql
+```
+
+Create a `.env` file in `Central Server/` with the variables described below, then start the server:
+
+```bash
+npm run dev
+```
+
+The first start downloads the embedding model from Hugging Face and seeds the known sites and apps before the server begins listening. Once it is up, `GET /health` returns `{"status":"ok"}`.
+
+### Chrome extension
+
+1. Open `chrome://extensions/` and turn on Developer mode.
+2. Click Load unpacked and select the `extensions/chrome` folder.
+3. Open the popup, create an account and log in. Tracking starts after login.
+
+The extension uses the deployed server by default. To use a local one, change `SERVER_URL` to `http://localhost:3000` in both `background.js` and `popup.js`. If your server runs elsewhere, add its address to `host_permissions` in `manifest.json` as well.
+
+### Android app
+
+Open the `Mobile Application` folder in Android Studio, let Gradle sync, and run the app on a device or emulator. After you log in, the app asks for usage access, which you grant in the system settings. It appears there as "Mobile Application".
+
+The app also uses the deployed server by default. To change that, edit `BASE_URL` in `app/src/main/java/com/example/mobileapplication/network/UsageApiClient.kt`. From the Android emulator, a server on your own machine is reachable at `http://10.0.2.2:3000`.
+
+The Gradle wrapper JAR is not in the repository, so `./gradlew` does not work in a fresh clone. To build from the command line, install Gradle 9.1.0 and generate the wrapper first:
+
+```bash
+cd "Mobile Application"
+gradle wrapper
+./gradlew assembleDebug
+```
+
+## Environment variables
+
+The server reads these from `Central Server/.env`.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `PORT` | Port the server listens on | `3000` |
+| `JWT_SECRET` | Key used to sign login tokens | A fixed value in the source |
+| `DB_HOST` | PostgreSQL host | `localhost` |
+| `DB_PORT` | PostgreSQL port | `5432` |
+| `DB_NAME` | Database name | `the_hive` |
+| `DB_USER` | Database user | A developer's username |
+| `DB_PASSWORD` | Database password | Empty |
+| `DB_SSL` | Set to `true` to connect over TLS, without certificate verification | Off |
+
+Always set `JWT_SECRET`. The default is public, so anyone could forge tokens for a server that relies on it.
+
+## Scripts
+
+Run these from `Central Server/`.
+
+| Command | What it does |
+| --- | --- |
+| `npm start` | Runs the server |
+| `npm run dev` | Runs the server with nodemon and restarts it when files change |
+
+## API
+
+Protected endpoints expect an `Authorization: Bearer <token>` header. Tokens come from registering or logging in and last seven days.
+
+| Method | Path | Token | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/api/auth/register` | No | Create an account and link the first device |
+| `POST` | `/api/auth/login` | No | Log in and optionally link a device |
+| `POST` | `/api/auth/link-device` | Yes | Link another device to the account |
+| `PATCH` | `/api/auth/persona` | Yes | Change the user's persona |
+| `POST` | `/api/activity/chrome` | Yes | Report that a site became active or was closed |
+| `POST` | `/api/activity/mobile` | Yes | Report app durations for a date |
+| `GET` | `/api/score` | Yes | Today's totals and score |
+| `GET` | `/api/rating` | Yes | Rating, tier, streak and persona |
+| `GET` | `/api/ranking/domain` | Yes | Today's rank and percentile in each category |
+| `GET` | `/api/summary/:date` | Yes | Top three categories for a date, with rankings |
+| `GET` | `/api/leaderboard` | No | All users' names, ratings, tiers and streaks |
+| `GET` | `/health` | No | Health check |
+
+The live feed is at `/ws/live?token=<jwt>`. It sends a `live_stats` message on connection and whenever activity changes, and an `eod_summary` message after the nightly job.
+
+## Testing
+
+The project has no automated tests, and `npm test` is still the npm placeholder that exits with an error. Android lint can be run with `./gradlew lintDebug` once the wrapper has been generated.
+
+## Project structure
 
 ```
 The-Hive/
 ├── Central Server/
-│   ├── src/
-│   │   └── index.js          # Application entry point
-│   ├── schema.sql             # PostgreSQL schema definitions
-│   ├── package.json
-│   └── package-lock.json
-│
+│   ├── schema.sql             Database schema
+│   └── src/
+│       ├── index.js           Entry point, nightly job and startup seeding
+│       ├── config/            Database pool, category weights, scoring constants
+│       ├── controllers/       Auth, activity, embeddings, scoring, rating, live feed
+│       ├── middleware/        JWT authentication
+│       ├── models/            Database queries and the in-memory session store
+│       └── routes/            API routes
 ├── Mobile Application/
-│   ├── app/                   # Main application source
-│   ├── gradle/                # Gradle wrapper
-│   ├── build.gradle.kts       # Root build configuration
-│   ├── settings.gradle.kts    # Module settings
-│   ├── gradle.properties      # JVM args & version config
-│   ├── gradlew                # Unix build script
-│   └── gradlew.bat            # Windows build script
-│
-├── extensions/
-│   └── chrome/
-│       ├── manifest.json      # Extension config (MV3)
-│       ├── background.js      # Service worker — tab tracking
-│       ├── popup.html         # Extension UI
-│       └── popup.js           # Auth & dashboard logic
-│
-└── .gitignore
+│   └── app/src/main/java/com/example/mobileapplication/
+│       ├── model/             Request and response types
+│       ├── network/           API clients and token storage
+│       ├── ui/                Compose screens and theme
+│       ├── usage/             Reads Android usage statistics
+│       └── worker/            Daily background report
+└── extensions/chrome/         Manifest, service worker and popup
 ```
 
----
+## Deployment
 
-## Database Schema
+Both clients are set up to use a server hosted on Render at `https://the-hive-uqio.onrender.com`. The repository contains no deployment configuration, so any hosting settings live outside it.
 
-The Central Server uses PostgreSQL with 7 core tables:
+## Limitations
 
-### `users`
-Stores core user identity, credentials, and rating state.
-```
-user_id (UUID PK) | name | email (UNIQUE) | password_hash
-persona_role | mu | sigma | display_rating | tier | streak | created_at
-```
-
-### `devices`
-Links devices to users for multi-device tracking.
-```
-device_id (VARCHAR PK) | user_id (FK → users) | device_type | linked_at
-```
-
-### `extension_events`
-Raw audit log of every tab activation and deactivation from the Chrome extension.
-```
-id | user_id (FK) | device_id | site | state (active/closed) | timestamp | created_at
-```
-
-### `usage_reports`
-Daily aggregated app/site usage per device, stored as JSONB.
-```
-id | user_id (FK) | device_id | date | apps (JSONB) | created_at
-UNIQUE(user_id, device_id, date)
-```
-
-### `daily_activity`
-Per-category daily usage totals, used for analytics and ratings.
-```
-PK(user_id, date, category) | total_minutes
-```
-
-### `app_embeddings`
-AI-generated 384-dimensional vector embeddings for semantic categorization, with an HNSW index for fast similarity search.
-```
-app_or_site (VARCHAR 255 PK) | category | embedding (vector 384) | source (seed/user) | created_at
-```
-
-### `uncategorized_queue`
-Holds newly encountered apps/sites pending AI categorization.
-```
-app_or_site (PK) | source | created_at
-```
-
----
-
-## Installation & Setup
-
-### Prerequisites
-
-- Node.js 14+
-- PostgreSQL 12+ with `uuid-ossp` and `vector` extensions
-- Android Studio (for mobile app)
-- Google Chrome (for extension development)
-
----
-
-### 1. Central Server
-
-```bash
-# Clone the repository
-git clone https://github.com/divyansh-1009/The-Hive.git
-cd "The-Hive/Central Server"
-
-# Install dependencies
-npm install
-
-# Set up the database (see Configuration below first)
-psql -U your_user -d your_database -f schema.sql
-
-# Start in development mode
-npm run dev
-
-# Or start in production
-npm start
-```
-
----
-
-### 2. Chrome Extension
-
-1. Open Chrome and navigate to `chrome://extensions/`
-2. Enable **Developer mode** (toggle in the top right)
-3. Click **Load unpacked**
-4. Select the `extensions/chrome/` directory
-5. The extension icon will appear in your toolbar
-
-To point the extension at a local server during development, edit the `SERVER_URL` constant in both `background.js` and `popup.js`:
-```javascript
-const SERVER_URL = "http://localhost:3000";
-```
-
----
-
-### 3. Android Mobile Application
-
-```bash
-cd "The-Hive/Mobile Application"
-```
-
-1. Open the `Mobile Application/` directory in **Android Studio**
-2. Let Gradle sync dependencies automatically
-3. Configure the server URL in the app's network configuration to point to your server
-4. Build and run on an emulator or physical device
-
----
-
-## Configuration
-
-### Central Server — Environment Variables
-
-Create a `.env` file in the `Central Server/` directory:
-
-```env
-# Database
-DATABASE_URL=postgresql://username:password@localhost:5432/thehive
-# or individual fields:
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=thehive
-DB_USER=your_db_user
-DB_PASSWORD=your_db_password
-
-# Authentication
-JWT_SECRET=your_super_secret_jwt_key
-
-# Server
-PORT=3000
-NODE_ENV=development
-```
-
-### PostgreSQL Extensions
-
-Ensure these extensions are enabled in your database before running `schema.sql`:
-
-```sql
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-CREATE EXTENSION IF NOT EXISTS "vector";
-```
-
----
-
-## API Overview
-
-All endpoints (except auth) require a `Bearer` JWT token in the `Authorization` header.
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `POST` | `/api/auth/register` | Register a new user |
-| `POST` | `/api/auth/login` | Login and receive a JWT token |
-| `POST` | `/api/activity/chrome` | Ingest a tab tracking event from the Chrome extension |
-| `GET` | `/api/activity/daily` | Retrieve daily activity summary for the authenticated user |
-| `GET` | `/api/user/profile` | Get the current user's profile, rating, and tier |
-
-### Example: Chrome Extension Event Payload
-
-```json
-POST /api/activity/chrome
-Authorization: Bearer <token>
-
-{
-  "deviceId": "uuid-v4-string",
-  "site": "github.com",
-  "state": "active",
-  "idleState": "ACTIVE",
-  "timestamp": 1709123456789
-}
-```
-
-### Example: Register Payload
-
-```json
-POST /api/auth/register
-
-{
-  "name": "johndoe",
-  "email": "john@example.com",
-  "password": "securepassword",
-  "personaRole": "CS",
-  "deviceId": "uuid-v4-string",
-  "deviceType": "chrome"
-}
-```
-
----
-
-## Extension Overview
-
-### How It Works
-
-The Chrome Extension (Manifest V3) runs a **persistent service worker** (`background.js`) that monitors all tab activity and streams events to the Central Server.
-
-**Device Identity** — On first install, a UUID is generated via `crypto.randomUUID()` and stored in `chrome.storage.local`. This persists across sessions and identifies the device uniquely.
-
-**Tab Tracking** — The service worker listens to four Chrome events:
-- `tabs.onActivated` — user switches tabs
-- `tabs.onUpdated` — tab URL changes (navigation)
-- `tabs.onRemoved` — tab is closed
-- `windows.onFocusChanged` — browser window loses or regains focus
-
-Each transition fires either an `active` or `closed` event to the server, allowing the backend to compute time-on-site precisely.
-
-**Idle Detection** — Every 30 seconds, the extension queries `chrome.idle.queryState()` with a 5-minute threshold. The current idle state (`ACTIVE`, `IDLE`, or `LOCKED`) is included in every event payload so the server can filter out truly inactive time.
-
-**Authentication** — The popup (`popup.html` / `popup.js`) handles login and signup. On successful authentication, the JWT token is stored in `chrome.storage.local` and automatically attached as a `Bearer` token on every outgoing request from the service worker.
-
-**Only HTTP/HTTPS URLs are tracked** — internal Chrome pages (`chrome://`), extension pages, and other non-web URLs are ignored automatically.
-
----
-
-## Contributing
-
-Contributions are welcome! Here's how to get started:
-
-1. **Fork** the repository on GitHub
-2. **Clone** your fork locally
-3. **Create a branch** for your feature or fix:
-   ```bash
-   git checkout -b feature/your-feature-name
-   ```
-4. **Make your changes** and commit with a clear message:
-   ```bash
-   git commit -m "feat: add username duplicate check on registration"
-   ```
-5. **Push** to your fork:
-   ```bash
-   git push origin feature/your-feature-name
-   ```
-6. **Open a Pull Request** against the `main` branch
-
-### Guidelines
-
-- Follow existing code style and naming conventions
-- Test your changes before submitting a PR
-- Keep PRs focused — one feature or fix per PR
-- Update documentation if you change behavior
-
----
+- Idle time in Chrome is counted as active time. The extension reports idle states in lowercase, as Chrome provides them, while the server only recognizes uppercase values.
+- Mobile reports are added to the day's totals instead of replacing them, so sending today's report more than once, or before the nightly report, counts the same usage again.
+- The similarity threshold is loose enough that unfamiliar names are usually placed in some category, even when the match is poor.
+- Open Chrome sessions are held in memory, so they are lost when the server restarts and cannot be shared between several server instances.
+- The nightly job works out the previous day in UTC but starts at midnight in the server's own time zone, so the server should run in UTC.
+- The `extension_events` and `usage_reports` tables exist in the schema, but the server does not write to them.
 
 ## License
 
-This project uses the **ISC License** as specified in `package.json`. A `LICENSE` file will be added to the repository shortly.
-
----
-
+The server's `package.json` declares the ISC license. The repository does not include a license file.
